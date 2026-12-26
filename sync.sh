@@ -14,7 +14,7 @@ rsync -a --delete --exclude .env --exclude 'config.bak.*' --exclude README.md --
 cp -a "$HOME/.local/bin/$VPN" "$SRC/files/bin/$VPN"
 cp -a "$HOME/.config/systemd/user/easyconnect-dns.service" "$HOME/.config/systemd/user/easyconnect.service" "$SRC/files/systemd/"
 
-for f in manifest.json BarWidget.qml i18n; do
+for f in manifest.json BarWidget.qml i18n preview.png .qmllint.ini lint.sh; do
   rm -rf "$SRC/$f"
   cp -a "$PLUGIN/$f" "$SRC/"
 done
