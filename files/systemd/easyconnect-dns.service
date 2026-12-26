@@ -1,0 +1,11 @@
+[Unit]
+Description=Forwarder DNS untuk resolver VPN di container (dipakai systemd-resolved untuk ~<domain VPN>)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.config/easyconnect/dns-fwd.py --listen 127.0.0.1:5354 --upstream-file %t/easyconnect-dns-upstream
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

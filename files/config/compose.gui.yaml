@@ -1,0 +1,42 @@
+# docker-easyconnect mode GUI — login lewat noVNC (http://127.0.0.1:8080) atau VNC 127.0.0.1:5901.
+# Dijalankan oleh: easyconnect start   (jangan dipanggil manual, env-nya disiapkan script itu).
+name: easyconnect
+
+services:
+  easyconnect:
+    image: ${EC_IMAGE:?}
+    container_name: easyconnect
+    hostname: easyconnect
+    # MAC TETAP: client Sangfor mengikat password tersimpan & hardware-ID ke MAC. Tanpa ini Docker memberi MAC acak
+    # tiap container dibuat ulang → auto-login crash (password tak terbuka) & server melihat "perangkat baru" setiap kali.
+    mac_address: "02:42:ac:11:00:02"
+    stdin_open: true
+    tty: true
+    restart: unless-stopped   # jendela login selalu tersedia: kalau client keluar (logout), container hidup lagi. `easyconnect stop` tetap mematikannya.
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      # DNS resolver client (127.0.0.1:5373) di-DNAT ke port 53 container oleh `easyconnect sync`; butuh route_localnet
+      net.ipv4.conf.all.route_localnet: "1"
+      net.ipv4.conf.default.route_localnet: "1"
+    environment:
+      # EXIT=1: kalau client keluar (logout), container berhenti → status bar jadi "mati" yang bersih.
+      EXIT: ${EXIT:-1}
+      # Link yang mau dibuka client (SSO/CAPTCHA) ditampilkan sebagai teks + ditulis ke /root/open-urls (≈ ~/.ecdata/open-urls)
+      URLWIN: "1"
+      USE_NOVNC: "1"
+      PASSWORD: ${VNC_PASSWORD:-omarchy}
+      PING_ADDR: ${PING_ADDR:-}
+      PING_INTERVAL: "600"
+      DISABLE_PKG_VERSION_XML: ${DISABLE_PKG_VERSION_XML:-}
+    ports:
+      - 127.0.0.1:1080:1080     # socks5 proxy
+      - 127.0.0.1:8888:8888     # http proxy
+      - 127.0.0.1:8080:8080     # noVNC — jendela login di browser
+      - 127.0.0.1:5901:5901     # VNC (kalau punya VNC client)
+      - 127.0.0.1:54530:54530   # web login EasyConnect (https://127.0.0.1:54530, abaikan warning sertifikat)
+    volumes:
+      - ${EC_DATA:?}:/root      # config & sesi login tersimpan di ~/.ecdata

@@ -1,0 +1,20 @@
+{
+  "title": "EasyConnect VPN",
+  "state.stopped": "mati",
+  "state.waiting": "menunggu login",
+  "state.connected": "tersambung",
+  "state.error": "perlu setup",
+  "detail.stopped": "Container mati. Start dulu, lalu login lewat tombol Login (jendela EasyConnect dibuka di browser).",
+  "detail.waiting": "Container jalan tapi belum login. Klik Login untuk membuka jendela EasyConnect di browser.",
+  "detail.connected": {
+    "other": "Tunnel aktif · %1 route"
+  },
+  "detail.synced": "route & DNS sudah tersinkron ke host",
+  "detail.error": "Docker belum bisa dipakai tanpa sudo. Jalankan sekali di terminal: easyconnect setup — lalu reboot.",
+  "action.start": "Start",
+  "action.stop": "Stop",
+  "action.login": "Login",
+  "action.sync": "Sync routes",
+  "action.logs": "Log",
+  "action.refresh": "Refresh"
+}

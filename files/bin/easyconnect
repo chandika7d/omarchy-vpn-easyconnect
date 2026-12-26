@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+# easyconnect — kendali Sangfor EasyConnect (docker-easyconnect) di Omarchy.
+#
+#   easyconnect start | stop | restart    nyalakan / matikan container VPN
+#   easyconnect login                     buka jendela login EasyConnect di browser (noVNC http://127.0.0.1:8080)
+#   easyconnect weblogin                  login lewat halaman web server VPN (tanpa VNC; bisa captcha/SSO)
+#   easyconnect status [--json]           status: container, tunnel, route, DNS (dibaca widget bar)
+#   easyconnect sync | unsync             pasang / lepas route + DNS VPN di host (helper root, tanpa password)
+#   easyconnect routes                    route, rule & DNS yang dipasang di host
+#   easyconnect log [-f] [-a]            log container tanpa baris yang bukan error (200 terakhir); -a = mentah
+#   easyconnect logs                      buka terminal baru yang mengikuti log
+#   easyconnect urls [--open]             link yang dibuka client (SSO/CAPTCHA); --open = buka link terakhir
+#   easyconnect edit                      edit ~/.config/easyconnect/.env (rahasia; dibuat dari .env.example kalau belum ada). edit config → config
+#   easyconnect setup                     SEKALI, butuh root: helper + grup docker + pull image
+set -euo pipefail
+
+DIR="$HOME/.config/easyconnect"
+CONFIG="$DIR/config"
+NAME=easyconnect
+PROJ=easyconnect
+HELPER=/usr/local/bin/easyconnect-sync
+SOCK="${DOCKER_HOST:-unix:///var/run/docker.sock}"
+SOCK="${SOCK#unix://}"
+PY=/usr/bin/python3
+[[ -x $PY ]] || PY=python3
+NOVNC_URL="http://127.0.0.1:8080"
+
+# ---- konfigurasi (default, lalu ditimpa oleh config) ----
+EC_MODE=gui EC_VERSION=7.6.7 EC_SERVER= EC_USER= EC_PASSWORD=***
+EC_DOMAINS= EC_DNS= EC_EXTRA_ROUTES= EC_ALLOW_DEFAULT=0
+EC_ROUTE_TABLE=230 EC_ROUTE_PRIO=2300 EC_LINK=docker0 PING_ADDR= EC_MAX_RETRY=3 EC_DNS_ALL=0
+# shellcheck source=/dev/null
+[[ -r $CONFIG ]] && source "$CONFIG"
+# Override + rahasia dari .env (format KEY="value", dibaca juga oleh docker compose). Taruh user/password di sini.
+ENV_FILE="${EC_ENV_FILE:-$DIR/.env}"
+if [[ -r $ENV_FILE ]]; then set -a; source "$ENV_FILE"; set +a; fi
+: "${EC_MODE:=gui}" "${EC_VERSION:=7.6.7}" "${EC_ALLOW_DEFAULT:=0}" "${EC_ROUTE_TABLE:=230}" "${EC_ROUTE_PRIO:=2300}" "${EC_LINK:=}" "${PING_ADDR:=}" "${EC_MAX_RETRY:=3}" "${EC_DNS_ALL:=0}"
+: "${VNC_PASSWORD:=omarchy}"
+
+say() { printf '%s\n' "$*"; }
+err() { printf '%s\n' "$*" >&2; }
+is_tty() { [[ -t 1 ]]; }
+
+# Notifikasi desktop hanya kalau bukan dari terminal (mis. dari widget bar) supaya pesan error tetap terlihat.
+notify() {
+  if ! is_tty && command -v omarchy-notification-send >/dev/null; then
+    omarchy-notification-send "EasyConnect: $1" "$2" >/dev/null 2>&1 || true
+  fi
+}
+
+# ---- docker: tanpa sudo setelah `easyconnect setup` + REBOOT. Sebelum reboot (sesi lama belum membawa grup docker)
+# pakai newgrp: shell baru dengan grup docker yang menerima perintah lewat stdin (`sg` sudah dihapus dari shadow-utils). ----
+dk() {
+  if [[ -w $SOCK ]]; then docker "$@"
+  elif command -v newgrp >/dev/null && id -nG "$USER" 2>/dev/null | grep -qw docker; then
+    newgrp docker <<< "$(printf '%q ' docker "$@")"
+  else
+    return 125
+  fi
+}
+docker_ok() { dk info --format '{{.ServerVersion}}' >/dev/null 2>&1; }
+need_docker() {
+  if docker_ok; then return 0; fi
+  err "Docker belum bisa dipakai tanpa sudo."
+  err "Jalankan sekali:  easyconnect setup    lalu REBOOT agar grup docker aktif."
+  notify "Docker butuh setup" "Jalankan sekali: easyconnect setup, lalu reboot."
+  return 125
+}
+running() { [[ "$(dk inspect -f '{{.State.Running}}' $NAME 2>/dev/null || echo false)" == true ]]; }
+tun_if() {
+  dk exec $NAME sh -c 'for d in /sys/class/net/*; do n=${d##*/}; case $n in tun*|utun*) printf "%s" "$n"; exit 0;; esac; done; exit 1' 2>/dev/null
+}
+container_ip() { dk inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $NAME 2>/dev/null; }
+container_resolv() { dk exec $NAME cat /etc/resolv.conf 2>/dev/null || true; }
+tun_mtu() { dk exec $NAME cat "/sys/class/net/$1/mtu" 2>/dev/null || echo 1400; }
+# Client membuat tun0 SEBELUM login sukses, jadi "tersambung" = tun0 ada DAN sudah ada route lewat tun0 (di-push server setelah login).
+tun_has_routes() { dk exec $NAME grep -qE "^$1[[:space:]]" /proc/net/route 2>/dev/null; }
+tun_connected() { local t; t=$(tun_if) && tun_has_routes "$t"; }
+# Resolver DNS milik client Sangfor ada di 127.0.0.1:5373 di container (UDP saja). Agar host bisa memakainya lewat
+# <ip-container>:53, pasang DNAT di dalam container + route_localnet (idempoten; sysctl juga sudah di compose).
+ensure_container_dns_nat() {
+  # sysctl TIDAK ada di image → tulis lewat /proc/sys. Rule DNAT: udp/53 yang datang dari host → resolver Sangfor 127.0.0.1:5373.
+  dk exec $NAME sh -c 'for d in /proc/sys/net/ipv4/conf/*/route_localnet; do echo 1 > "$d" 2>/dev/null; done; iptables -t nat -C PREROUTING -p udp --dport 53 -j DNAT --to-destination 127.0.0.1:5373 2>/dev/null || iptables -t nat -I PREROUTING 1 -p udp --dport 53 -j DNAT --to-destination 127.0.0.1:5373' 2>/dev/null \
+    || err "Catatan: tidak bisa memasang DNAT DNS di container — DNS private tidak akan resolve dari host."
+}
+
+# Interface host yang jadi gateway ke container. Compose membuat bridge sendiri (br-<12 digit network id>),
+# jadi kalau EC_LINK kosong/tidak ada, deteksi otomatis dari network container.
+host_link() {
+  local link="$EC_LINK" nid
+  if [[ -n $link && -e /sys/class/net/$link ]]; then printf '%s' "$link"; return 0; fi
+  nid=$(dk inspect -f '{{range .NetworkSettings.Networks}}{{.NetworkID}}{{end}}' $NAME 2>/dev/null || true)
+  if [[ -n $nid && -e /sys/class/net/br-${nid:0:12} ]]; then printf 'br-%s' "${nid:0:12}"; return 0; fi
+  if [[ -e /sys/class/net/docker0 ]]; then printf 'docker0'; return 0; fi
+  return 1
+}
+
+# resolv.conf container → "dns" dan "domains" (dipisah spasi). Config manual (EC_DNS/EC_DOMAINS) menang bila diisi.
+vpn_dns_domains() {  # sets REPLY_DNS / REPLY_DOMAINS
+  local res; res=$(container_resolv)
+  REPLY_DNS=$EC_DNS; REPLY_DOMAINS=$EC_DOMAINS
+  [[ -z $REPLY_DNS ]] && REPLY_DNS=$(awk '/^[[:space:]]*nameserver/{print $2}' <<<"$res" | grep -v '^127\.' | tr '\n' ' ' || true)
+  [[ -z $REPLY_DOMAINS ]] && REPLY_DOMAINS=$(awk '/^[[:space:]]*(search|domain)/{for(i=2;i<=NF;i++) printf "%s ", $i}' <<<"$res" | tr ' ' '\n' | grep -vE '^\.?$' | tr '\n' ' ' || true)
+  REPLY_DNS=${REPLY_DNS% }; REPLY_DOMAINS=${REPLY_DOMAINS% }
+}
+
+# ---- fail-safe login CLI ----
+# Loop login di container (start-sangfor.sh) mengulang tiap ±5 detik selama MAX_RETRY belum habis; password salah =
+# hantam server → captcha "brute-force" / akun terkunci. Karena itu: begitu log bilang "Authenticate failed",
+# container dihentikan SEBELUM retry berikutnya, dan alasannya disimpan untuk ditampilkan di status/widget.
+ERR_FILE="${XDG_RUNTIME_DIR:-/tmp}/easyconnect.last-error"
+auth_failure() {  # cetak alasan penolakan server kalau ada di log terakhir
+  dk logs --tail 80 "$NAME" 2>&1 | tr -d '\r' | grep -oE 'Authenticate failed, reason: .*' | tail -1 | sed 's/^Authenticate failed, reason: //'
+}
+stop_on_auth_failure() {  # return 0 kalau (baru saja) gagal login dan container dihentikan
+  local reason
+  reason=$(auth_failure) || true
+  [[ -n $reason ]] || return 1
+  dk stop -t 3 "$NAME" >/dev/null 2>&1 || true
+  printf '%s\n' "$reason" > "$ERR_FILE"
+  REASON="$reason"
+  return 0
+}
+
+tun_routes() {  # $1 = interface tun di container, $2 = ip container → daftar CIDR (baris baru)
+  local -a flags=()
+  if [[ $EC_ALLOW_DEFAULT == 1 ]]; then flags+=(--allow-default); fi
+  dk exec $NAME cat /proc/net/route 2>/dev/null | $PY "$DIR/route-parse.py" "$1" "$2" ${flags[@]+"${flags[@]}"}
+}
+
+compose() {
+  local file="$DIR/compose.$EC_MODE.yaml"
+  export EC_IMAGE="hagb/docker-easyconnect:$EC_VERSION" EC_DATA="$HOME/.ecdata" EC_CLI_DATA="$HOME/.easyconn"
+  export VNC_PASSWORD="$VNC_PASSWORD" PING_ADDR="$PING_ADDR" EC_VERSION="$EC_VERSION" EC_MAX_RETRY="$EC_MAX_RETRY"
+  if [[ $EC_MODE == cli ]]; then
+    [[ -n $EC_SERVER && -n $EC_USER ]] || { err "EC_MODE=cli butuh EC_SERVER, EC_USER, EC_PASSWORD di $ENV_FILE (easyconnect edit)"; return 1; }
+    # vpn-config.sh di container menjalankan `bash -c "exec easyconn login $CLI_OPTS"` → string diparse ulang oleh
+    # bash, jadi setiap nilai harus di-escape gaya bash (%q) agar karakter spesial ($ " ' \ dll.) sampai utuh.
+    # Tanpa -t pwd: resep asli user (docker run ... CLI_OPTS="-d addr -u user -p pass") tidak memakainya dan itu yang dulu jalan;
+    # dengan -t pwd server menjawab "Invalid username or password".
+    export CLI_OPTS="-d $(printf '%q' "$EC_SERVER") -u $(printf '%q' "$EC_USER") -p $(printf '%q' "$EC_PASSWORD")"
+  fi
+  dk compose -p "$PROJ" -f "$file" "$@"
+}
+
+open_browser() {
+  if command -v omarchy-launch-browser >/dev/null; then omarchy-launch-browser "$1" >/dev/null 2>&1 &
+  else xdg-open "$1" >/dev/null 2>&1 & fi
+}
+open_terminal() {  # $1 = perintah shell
+  if command -v omarchy-launch-terminal >/dev/null; then omarchy-launch-terminal bash -lc "$1" >/dev/null 2>&1 &
+  elif command -v xdg-terminal-exec >/dev/null; then xdg-terminal-exec bash -lc "$1" >/dev/null 2>&1 &
+  else err "Tidak ada launcher terminal (omarchy-launch-terminal / xdg-terminal-exec)."; fi
+}
+cmd_logs() { open_terminal "$HOME/.local/bin/easyconnect log -f"; }
+
+# ---- perintah ----
+cmd_start() {
+  need_docker
+  if running; then say "Container $NAME sudah jalan."; return 0; fi
+  mkdir -p "$HOME/.ecdata"
+  [[ -e $HOME/.easyconn ]] || : > "$HOME/.easyconn"
+  compose up -d
+  say "Container $NAME nyala."
+  rm -f "$ERR_FILE"   # pesan penolakan login lama tidak relevan untuk sesi baru
+  if [[ $EC_MODE == gui ]]; then
+    say "Login: easyconnect login   (browser → $NOVNC_URL, password VNC: $VNC_PASSWORD)"
+    return 0
+  fi
+  # Mode cli: pantau 30 detik pertama. Tunnel aktif → selesai. Login ditolak → hentikan container sebelum loop mengulang.
+  local i REASON=""
+  for i in $(seq 1 15); do
+    sleep 2
+    if tun=$(tun_if) && tun_has_routes "$tun"; then
+      say "Tersambung (tunnel $tun aktif, route sudah di-push)."
+      return 0
+    fi
+    if stop_on_auth_failure; then
+      err "Login DITOLAK server: $REASON"
+      err "Container dihentikan agar tidak mengulang login (server bisa mengunci akun). Perbaiki .env lalu: easyconnect start"
+      notify "Login ditolak" "$REASON — container dihentikan, tidak retry."
+      return 1
+    fi
+  done
+  say "Belum tersambung setelah 30 detik — cek: easyconnect status / easyconnect log"
+}
+
+cmd_stop() {
+  need_docker
+  if running; then compose down --remove-orphans 2>/dev/null || dk rm -f "$NAME" >/dev/null 2>&1 || true; else say "Container $NAME sudah mati."; fi
+  cmd_unsync || true
+  say "Container $NAME mati; route/DNS VPN di host dilepas."
+}
+
+cmd_login() {
+  need_docker
+  if [[ $EC_MODE != gui ]]; then say "Mode cli: login otomatis, tidak ada jendela login. Cek: easyconnect status"; return 0; fi
+  running || cmd_start
+  local _port
+  for _port in $(seq 1 20); do
+    if (exec 3<>"/dev/tcp/127.0.0.1/8080") 2>/dev/null; then break; fi
+    sleep 1
+  done
+  open_browser "$NOVNC_URL"
+  say "Jendela login EasyConnect dibuka di browser: $NOVNC_URL (password VNC: $VNC_PASSWORD)"
+}
+
+call_helper() {  # $1 = apply|clear, $2 = request file (opsional)
+  if [[ ! -x $HELPER ]]; then
+    err "Helper $HELPER belum terpasang. Jalankan sekali: easyconnect setup"
+    notify "Butuh setup sekali" "Jalankan di terminal: easyconnect setup (lalu reboot)."
+    return 1
+  fi
+  if (( EUID == 0 )); then "$HELPER" "$@"
+  elif ! sudo -n "$HELPER" "$@"; then
+    err "sudo menolak tanpa password. Jalankan sekali: easyconnect setup (memasang aturan NOPASSWD untuk helper)."
+    notify "Butuh setup sekali" "Jalankan di terminal: easyconnect setup (lalu reboot)."
+    return 1
+  fi
+}
+
+cmd_unsync() { call_helper clear "$EC_ROUTE_TABLE"; }
+
+cmd_sync() {
+  need_docker
+  if ! running; then err "Container $NAME belum jalan. easyconnect start dulu."; return 1; fi
+  local tun ip mtu routes="" dns domains res req n
+  if ! tun=$(tun_if); then
+    err "Belum login (interface tun belum ada di container). Login dulu: easyconnect login"
+    notify "Belum login" "Klik Login di widget, atau: easyconnect login"
+    return 2
+  fi
+  ip=$(container_ip)
+  mtu=$(tun_mtu "$tun")
+  routes=$(tun_routes "$tun" "$ip" || true)
+  local link; link=$(host_link) || { err "Interface host ke container tidak ditemukan (EC_LINK='$EC_LINK'). Cek: ip -br addr"; return 1; }
+
+  # DNS & domain: manual dari config menang, kalau kosong auto-detect dari /etc/resolv.conf container
+  local dns domains REPLY_DNS REPLY_DOMAINS
+  vpn_dns_domains; dns=$REPLY_DNS; domains=$REPLY_DOMAINS
+  # DNS hanya dipasang kalau ada domain yang mau dirutekan ke VPN (EC_DOMAINS) atau EC_DNS_ALL=1.
+  # DNS per-link TANPA routing domain bikin systemd-resolved goyang (A record acak gagal) → jangan pernah pasang begitu.
+  if [[ -z $domains && $EC_DNS_ALL == 1 ]]; then domains="ALL"; fi
+  if [[ -z $dns && -n $domains ]]; then
+    # pakai resolver Sangfor di container LEWAT forwarder lokal (dns-fwd.py, 127.0.0.1:5354): systemd-resolved menolak
+    # jawaban mentah resolver Sangfor (AAAA dijawab dengan record A). Hanya kalau resolver terbukti menjawab (dicek 5×).
+    ensure_container_dns_nat
+    local k ok=0
+    for k in 1 2 3 4 5; do $PY "$DIR/dns-probe.py" "$ip" >/dev/null 2>&1 && { ok=1; break; }; sleep 1; done
+    if (( ok )); then
+      printf '%s\n' "$ip" > "$XDG_RUNTIME_DIR/easyconnect-dns-upstream"
+      systemctl --user start easyconnect-dns.service >/dev/null 2>&1 || true
+      dns="127.0.0.1:5354"
+    else dns=""; domains=""; err "Resolver DNS di container ($ip:53) tidak menjawab — DNS host TIDAK diubah, hanya route yang dipasang."; fi
+  elif [[ -z $domains ]]; then
+    dns=""   # tanpa domain → tanpa DNS per-link
+  fi
+
+  # Pastikan trafik dari host yang diteruskan ke tunnel di-NAT di dalam container (idempoten)
+  dk exec $NAME sh -c "iptables -t nat -C POSTROUTING -o $tun -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o $tun -j MASQUERADE" 2>/dev/null \
+    || err "Catatan: tidak bisa memastikan MASQUERADE di container (image biasanya sudah melakukannya)."
+
+  req=$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/easyconnect-sync.XXXXXX")
+  {
+    echo "table $EC_ROUTE_TABLE"; echo "prio $EC_ROUTE_PRIO"; echo "link $link"; echo "mtu $mtu"; echo "via $ip"
+    for n in $routes $EC_EXTRA_ROUTES; do echo "route $n"; done
+    for n in $dns; do echo "dns $n"; done
+    for n in $domains; do echo "domain $n"; done
+  } > "$req"
+  call_helper apply "$req"
+  rm -f "$req"
+  n=$(wc -w <<<"$routes $EC_EXTRA_ROUTES")
+  say "Gateway  : $ip lewat $link (table $EC_ROUTE_TABLE, rule iif lo prio $EC_ROUTE_PRIO)"
+  say "Route    : $(tr '\n' ' ' <<<"$routes") $EC_EXTRA_ROUTES"
+  if [[ -n $dns ]]; then
+    say "DNS VPN  : ${dns}$( [[ $dns == 127.0.0.1:* ]] && echo "  (forwarder lokal → resolver Sangfor di container $ip)")   domain: ${domains:-?}$( [[ $domains == ALL ]] && echo '  (SEMUA query lewat VPN selama tersambung)')"
+  else
+    say "DNS VPN  : tidak dipasang (resolver container tidak menjawab / belum login) — internet host tidak terpengaruh"
+  fi
+  [[ $domains != ALL && -n $domains ]] || [[ $domains == ALL ]] || say "Catatan: domain private tidak terdeteksi otomatis — isi EC_DOMAINS (dan EC_DNS) di $ENV_FILE kalau domain internal tidak resolve."
+  notify "Routes & DNS VPN aktif" "$n route via $ip · DNS ${dns:-?}"
+}
+
+cmd_routes() {
+  local link="$EC_LINK"
+  [[ -z $link || ! -e /sys/class/net/$link ]] && running 2>/dev/null && link=$(host_link 2>/dev/null || true)
+  say "== ip rule (table $EC_ROUTE_TABLE) =="
+  ip rule list | grep -E "(lookup|table) $EC_ROUTE_TABLE\b" || say "(belum ada — jalankan: easyconnect sync)"
+  say "== ip route table $EC_ROUTE_TABLE =="
+  ip route show table "$EC_ROUTE_TABLE" 2>/dev/null || say "(kosong)"
+  say "== DNS di ${link:-?} =="
+  if [[ -n $link ]]; then resolvectl status "$link" 2>/dev/null | grep -A4 -E 'DNS Servers|DNS Domain' || say "(belum diset)"; else say "(container tidak jalan, link tidak diketahui)"; fi
+}
+
+cmd_status() {
+  local json=0 state=stopped dok=yes run=false tun="" ip="" mtu="" routes="" nr=0 synced=false dns="" domains="" res error=""
+  [[ ${1:-} == --json ]] && json=1
+  if ! docker_ok; then
+    dok=no state=error error="docker unreachable without sudo: run 'easyconnect setup', then reboot"
+  elif running; then
+    run=true
+    ip=$(container_ip)
+    if tun=$(tun_if) && tun_has_routes "$tun"; then
+      state=connected
+      routes=$(tun_routes "$tun" "$ip" || true)
+      nr=$(wc -w <<<"$routes")
+      mtu=$(tun_mtu "$tun")
+      if ip route show table "$EC_ROUTE_TABLE" 2>/dev/null | grep -q .; then synced=true; fi
+    else
+      state=waiting
+    fi
+    local dns domains REPLY_DNS REPLY_DOMAINS
+    vpn_dns_domains; dns=$REPLY_DNS; domains=$REPLY_DOMAINS
+    # tampilkan apa yang Efektif di host (resolvectl), bukan tebakan
+    if [[ $synced == true ]]; then
+      local l; l=$(host_link 2>/dev/null || true)
+      [[ -n $l ]] && { dns=$(resolvectl dns "$l" 2>/dev/null | sed -n 's/^[^:]*: //p'); domains=$(resolvectl domain "$l" 2>/dev/null | sed -n 's/^[^:]*: //p' | tr -d '~'); }
+    fi
+  fi
+  # Fail-safe mode cli: login ditolak server → hentikan container agar loop login tidak mengulang (anti brute-force lock)
+  if [[ $run == true && $state == waiting && $EC_MODE == cli ]]; then
+    local REASON=""
+    if stop_on_auth_failure; then
+      run=false; state=stopped; ip=""; tun=""
+      error="login ditolak server: $REASON (container dihentikan, tidak retry)"
+    fi
+  fi
+  if [[ $state == stopped && -z $error && -s $ERR_FILE ]]; then
+    error="login terakhir ditolak server: $(head -n1 "$ERR_FILE")"
+  fi
+  # Watchdog DNS: hanya relevan kalau SEMUA DNS host dilewatkan ke resolver VPN (~.): kalau dia berhenti menjawab →
+  # lepas sync segera supaya internet host tidak mati (pernah terjadi).
+  if [[ $state == connected && $synced == true && $EC_DNS_ALL == 1 && -z $EC_DOMAINS && -n $ip ]]; then
+    if ! $PY "$DIR/dns-probe.py" "${EC_DNS:-$ip}" >/dev/null 2>&1; then
+      call_helper clear >/dev/null 2>&1 || true
+      synced=false
+      error="DNS VPN (${EC_DNS:-$ip}) tidak menjawab — sync dilepas otomatis agar DNS host aman. Cek: easyconnect log"
+      notify "DNS VPN tidak menjawab" "Sync route/DNS dilepas otomatis supaya internet host aman."
+    fi
+  fi
+  # Self-healing: tunnel/container sudah tidak ada tapi route lama masih terpasang → lepas otomatis
+  # (helper tanpa password), supaya trafik ke jaringan private tidak blackhole.
+  if [[ $state != connected && $synced == true ]]; then
+    call_helper clear "$EC_ROUTE_TABLE" >/dev/null 2>&1 || true
+    synced=false
+  fi
+  if (( json )); then
+    $PY "$DIR/status-json.py" "$state" "$dok" "$run" "$tun" "$ip" "$mtu" "$nr" "$synced" "${dns% }" "${domains% }" "$EC_MODE" "$EC_VERSION" "$error"
+    return 0
+  fi
+  say "EasyConnect VPN  (docker-easyconnect $EC_VERSION, mode $EC_MODE)"
+  case $state in
+    error) say "  Docker    : BELUM bisa tanpa sudo → jalankan: easyconnect setup, lalu reboot" ;;
+    stopped) say "  Container : mati  →  easyconnect start"; [[ -n $error ]] && say "  Login     : $error" ;;
+    waiting) say "  Container : jalan ($ip), MENUNGGU LOGIN  →  easyconnect login" ;;
+    connected)
+      say "  Container : jalan ($ip)   tunnel: $tun mtu $mtu   $nr route via tun"
+      say "  Host sync : $([[ $synced == true ]] && echo "AKTIF (table $EC_ROUTE_TABLE, rule iif lo)" || echo "BELUM  →  easyconnect sync")"
+      ;;
+  esac
+  if [[ $state == connected ]]; then say "  DNS VPN   : ${dns:-?}   domain: ${domains:-?}"; fi
+  say "  Proxy     : socks5 127.0.0.1:1080 · http 127.0.0.1:8888"
+  [[ -n $error ]] && return 1
+  return 0
+}
+
+# Baris log container yang TERNYATA BUKAN error (noise bawaan image docker-easyconnect) — disembunyikan oleh `easyconnect log`;
+# `easyconnect log -a` menampilkan semuanya mentah. Tambahkan pola ke sini kalau masih ada yang ganggu.
+LOG_NOISE='Downloading|Extracting|Pull complete|Pulling fs layer|Download complete|Already exists|Verifying Checksum|^Waiting$|^(Container|Network|Image) .*(Creat|Start|Stop|Remov|Recreat|Pull|Statu)|^Error: ipv4: FIB table does not exist|^Flush terminated|^Error: Missing goto target for action goto|ulimit: open files: cannot modify limit|logging deactivated \(can.t log to stdout when daemonized\)|Cleaning stale pidfile|New Xtigervnc server|Use xtigervncviewer|Warning: .self.pem. not found|: (ps|xclip|tigervncserver|tigervncpasswd): not found|^/+$|^[\r ]*$|calling iptables hook that uses nft by force|^PORT=|^x11vnc |^The VNC desktop|^ListenOn|^-+$|^(Insecure|PID|Http|PNG|X DAMAGE|Scroll|Shared|Fallback)'
+cmd_log() {
+  need_docker
+  local -a opts=(--tail 200) args=() raw=0 a
+  for a in "$@"; do
+    case $a in -f) opts=(-f --tail 200) ;; -a|--all) raw=1 ;; *) args+=("$a") ;; esac
+  done
+  if (( raw )); then dk logs "${opts[@]}" "$NAME" "${args[@]}" 2>&1
+  else dk logs "${opts[@]}" "$NAME" 2>&1 | sed -u 's/\r$//' | grep --line-buffered -vE "$LOG_NOISE" || true; fi
+}
+
+cmd_urls() {
+  local f="$HOME/.ecdata/open-urls" last
+  [[ -f $f ]] || { say "Belum ada link yang dibuka client EasyConnect ($f)."; return 0; }
+  if [[ ${1:-} == --open ]]; then
+    last=$(tail -n1 "$f"); [[ -n $last ]] || { say "File kosong."; return 0; }
+    open_browser "$last"; say "Dibuka: $last"
+  else
+    tail -n 10 "$f"
+  fi
+}
+
+cmd_weblogin() {  # login lewat halaman web server VPN (tanpa VNC, bisa isi captcha/SSO): client di container dihubungi lewat 127.0.0.1:54530
+  need_docker
+  running || cmd_start
+  open_browser "https://127.0.0.1:54530"
+  sleep 2
+  open_browser "https://${EC_SERVER}/"
+  say "1) Terima sertifikat self-signed di https://127.0.0.1:54530 bila browser meminta"
+  say "2) Login di halaman VPN: https://${EC_SERVER}/  — tunnel dibangun oleh client di container."
+}
+cmd_edit() {  # easyconnect edit → .env (dibuat dari .env.example kalau belum ada); easyconnect edit config → config
+  local f="$DIR/.env"
+  [[ ${1:-} == config ]] && f="$CONFIG"
+  if [[ ! -f $f && -f $DIR/.env.example ]]; then
+    cp "$DIR/.env.example" "$f"; chmod 600 "$f"; say "Dibuat $f dari .env.example — isi lalu simpan (chmod 600)."
+  fi
+  if [[ -n ${EDITOR:-} ]]; then "$EDITOR" "$f"; else xdg-open "$f" >/dev/null 2>&1 & fi
+}
+cmd_setup() {
+  local self="$DIR/setup-root.sh"
+  if (( EUID == 0 )); then exec /usr/bin/bash "$self" "$USER"; fi
+  if is_tty; then exec sudo /usr/bin/bash "$self" "$USER"; fi
+  say "Butuh password admin (dialog Omarchy akan muncul)…"
+  exec pkexec /usr/bin/bash "$self" "$USER"
+}
+
+case "${1:-}" in
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) need_docker; running && compose down --remove-orphans || true; cmd_start ;;
+  login) cmd_login ;;
+  weblogin) cmd_weblogin ;;
+  sync) cmd_sync ;;
+  unsync) cmd_unsync ;;
+  routes) cmd_routes ;;
+  status) shift; cmd_status "$@" ;;
+  log) shift; cmd_log "$@" ;;
+  logs) cmd_logs ;;
+  urls) shift; cmd_urls "$@" ;;
+  edit) shift; cmd_edit "$@" ;;
+  setup) cmd_setup ;;
+  compose) shift; compose "$@" ;;
+  -h|--help|help|"")
+    sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
+  *) err "Perintah tidak dikenal: $1 (lihat: easyconnect --help)"; exit 2 ;;
+esac

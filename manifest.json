@@ -1,0 +1,54 @@
+{
+  "$schema": "https://raw.githubusercontent.com/omarchy/omarchy/main/schemas/plugin.json",
+  "schemaVersion": 1,
+  "id": "chandika.easyconnect",
+  "name": "EasyConnect VPN",
+  "version": "0.1.0",
+  "author": "chandika",
+  "license": "MIT",
+  "description": "Sangfor EasyConnect (docker-easyconnect) dari bar: status tunnel, start/stop, login lewat browser, sync route & DNS private ke host, dan log.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "EasyConnect VPN",
+    "description": "Ikon VPN di bar. Klik kiri: popup status + tombol Start/Stop/Login/Sync routes/Log. Klik kanan: start/stop cepat. Klik tengah: buka jendela login. Mengendalikan container docker 'easyconnect' lewat ~/.local/bin/easyconnect (butuh sudoless Docker + helper root dari `easyconnect setup`).",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "autoSync": true,
+      "pollIntervalSec": 5,
+      "showLabel": false
+    },
+    "schema": [
+      {
+        "key": "autoSync",
+        "type": "boolean",
+        "label": "Auto-sync routes & DNS",
+        "defaultValue": true,
+        "description": " Begitu tunnel VPN hidup, pasang otomatis route + DNS private ke host (easyconnect sync)."
+      },
+      {
+        "key": "pollIntervalSec",
+        "type": "integer",
+        "label": "Poll interval (seconds)",
+        "min": 2,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 5,
+        "description": "Seberapa sering status dibaca saat container menyala. Saat mati widget tidak melakukan apa-apa."
+      },
+      {
+        "key": "showLabel",
+        "type": "boolean",
+        "label": "Show text label",
+        "defaultValue": false,
+        "description": "Tampilkan tulisan di sebelah ikon."
+      }
+    ]
+  }
+}

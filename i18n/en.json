@@ -1,0 +1,21 @@
+{
+  "title": "EasyConnect VPN",
+  "state.stopped": "off",
+  "state.waiting": "waiting for login",
+  "state.connected": "connected",
+  "state.error": "needs setup",
+  "detail.stopped": "Container is off. Start it, then log in through the Login button (opens the EasyConnect window in your browser).",
+  "detail.waiting": "Container is running but not logged in. Click Login to open the EasyConnect window in your browser.",
+  "detail.connected": {
+    "one": "Tunnel up · %1 route",
+    "other": "Tunnel up · %1 routes"
+  },
+  "detail.synced": "routes & DNS synced to host",
+  "detail.error": "Docker is not reachable without sudo. Run once in a terminal: easyconnect setup — then reboot.",
+  "action.start": "Start",
+  "action.stop": "Stop",
+  "action.login": "Login",
+  "action.sync": "Sync routes",
+  "action.logs": "Logs",
+  "action.refresh": "Refresh"
+}

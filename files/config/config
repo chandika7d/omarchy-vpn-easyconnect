@@ -1,0 +1,48 @@
+# ~/.config/easyconnect/config — pengaturan EasyConnect (docker-easyconnect) di Omarchy
+# Ubah nilai di bawah, lalu jalankan: easyconnect restart
+# File ini dibaca oleh ~/.local/bin/easyconnect (bash), jadi pakai format VAR="nilai"
+
+# Mode login:
+#   gui = login lewat browser (noVNC di http://127.0.0.1:8080). Support captcha/SMS/TOTP, password tidak disimpan.
+#   cli = username+password di file ini, auto-login & auto-reconnect tanpa jendela (hanya untuk user+password).
+EC_MODE="${EC_MODE:-gui}"
+
+# Versi client EasyConnect: 7.6.7 (default) atau 7.6.3. Samakan dengan versi server kantor.
+EC_VERSION="${EC_VERSION:-7.6.7}"
+
+# Khusus EC_MODE=cli: alamat server (host:port, mis. vpn.contoh.co.id:443), username, password
+EC_SERVER="${EC_SERVER:-}"
+EC_USER=""
+EC_PASSWORD=""
+
+# Password VNC/noVNC untuk mode gui (maks 8 karakter). Dipakai saat login lewat browser.
+VNC_PASSWORD=***
+
+# Domain private yang DNS-nya harus lewat VPN, dipisah spasi. Kosong = tidak ada DNS yang diubah (hanya route).
+# Diisi → DNS per-link ~domain diarahkan ke resolver client di container (dicek dulu bahwa dia menjawab).
+EC_DOMAINS="${EC_DOMAINS:-}"
+
+# DNS server VPN, dipisah spasi. Kosongkan = auto-detect dari container.
+# Contoh: EC_DNS="10.1.1.1 10.1.1.2"
+EC_DNS=""
+
+# Route tambahan manual (CIDR, dipisah spasi) selain yang terdeteksi otomatis dari interface tun di container.
+EC_EXTRA_ROUTES=""
+
+# 1 = ikuti route default (0.0.0.0/0) kalau server push full-tunnel. 0 = lewati (split-tunnel, lebih aman).
+EC_ALLOW_DEFAULT=0
+
+# 1 = saat tersambung, SEMUA query DNS host dilewatkan ke resolver VPN (routing domain "~.").
+# BERBAHAYA kalau resolver VPN tidak menjawab → DNS host mati semua = internet mati. Default 0.
+# Script mengecek resolver dulu sebelum memasang, dan watchdog melepasnya kalau berhenti menjawab.
+EC_DNS_ALL=0
+
+# Table routing & prioritas rule ip yang dipakai di host. Table 230 / prio 2300 kosong di Omarchy default.
+EC_ROUTE_TABLE=230
+EC_ROUTE_PRIO=2300
+
+# Interface host yang jadi gateway ke container. Kosong = auto-detect (compose membuat bridge br-<id> sendiri).
+EC_LINK=""
+
+# Keepalive: alamat (IP/domain) di jaringan VPN yang di-ping rutin agar server tidak memutus. Kosong = mati.
+PING_ADDR=""

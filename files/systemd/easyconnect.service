@@ -1,0 +1,12 @@
+[Unit]
+Description=EasyConnect VPN (docker-easyconnect) - nyalakan container saat login supaya jendela login selalu siap
+After=docker.socket network-online.target
+Wants=easyconnect-dns.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/easyconnect start
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target

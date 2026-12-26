@@ -1,0 +1,34 @@
+# docker-easyconnect mode CLI — login otomatis username+password, auto-relogin saat putus (EXIT kosong).
+# Dijalankan oleh: easyconnect start   dengan EC_MODE=cli di ~/.config/easyconnect/config.
+name: easyconnect
+
+services:
+  easyconnect:
+    image: hagb/docker-easyconnect:cli
+    container_name: easyconnect
+    hostname: easyconnect
+    mac_address: "02:42:ac:11:00:02"   # MAC bridge default docker run (perangkat yang terdaftar di server)   # MAC tetap (lihat compose.gui.yaml)
+    stdin_open: true
+    tty: true
+    restart: "no"
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.route_localnet: "1"
+      net.ipv4.conf.default.route_localnet: "1"
+    environment:
+      EC_VER: ${EC_VERSION:?}
+      CLI_OPTS: ${CLI_OPTS:?}
+      # Atap keras: maksimal 3 reconnect setelah tunnel putus (loop login di container ±5 detik sekali).
+      # Selain itu `easyconnect start/status` menghentikan container begitu server menolak login, sebelum retry berikutnya.
+      MAX_RETRY: ${EC_MAX_RETRY:-3}
+      PING_ADDR: ${PING_ADDR:-}
+      PING_INTERVAL: "600"
+    ports:
+      - 127.0.0.1:1080:1080     # socks5 proxy
+      - 127.0.0.1:8888:8888     # http proxy
+    volumes:
+      - ${EC_CLI_DATA:?}:/root/.easyconn   # file (bukan folder) yang menyimpan sesi login
